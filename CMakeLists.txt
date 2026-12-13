@@ -15,8 +15,12 @@ function(configure_hw3_target target)
     endif()
 endfunction()
 
+add_library(life STATIC src/life.cpp)
+configure_hw3_target(life)
+
 add_executable(ga src/main.cpp)
 configure_hw3_target(ga)
+target_link_libraries(ga PRIVATE life)
 
 add_executable(analyze tools/analyze.cpp)
 configure_hw3_target(analyze)
@@ -25,12 +29,10 @@ include(CTest)
 if(BUILD_TESTING)
     add_executable(life_test tests/life_test.cpp)
     configure_hw3_target(life_test)
+    target_link_libraries(life_test PRIVATE life)
     add_test(NAME life_test COMMAND life_test)
 
     add_executable(ga_test tests/ga_test.cpp)
     configure_hw3_target(ga_test)
     add_test(NAME ga_test COMMAND ga_test)
-
-    # Temporary scaffolding: remove this property when real tests are added.
-    set_tests_properties(life_test PROPERTIES SKIP_RETURN_CODE 77)
 endif()
