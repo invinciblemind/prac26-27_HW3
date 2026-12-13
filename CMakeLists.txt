@@ -32,5 +32,5 @@ if(BUILD_TESTING)
     add_test(NAME ga_test COMMAND ga_test)
 
     # Temporary scaffolding: remove this property when real tests are added.
-    set_tests_properties(life_test ga_test PROPERTIES SKIP_RETURN_CODE 77)
+    set_tests_properties(life_test PROPERTIES SKIP_RETURN_CODE 77)
 endif()
