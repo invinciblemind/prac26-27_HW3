@@ -1,4 +1,5 @@
 #include "fitness.hpp"
+#include "ga.hpp"
 #include "life_fitness.hpp"
 #include "operations.hpp"
 #include "solution.hpp"
@@ -7,8 +8,10 @@
 #include <array>
 #include <cstdlib>
 #include <exception>
+#include <functional>
 #include <initializer_list>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -35,6 +38,8 @@ static_assert(!std::is_abstract_v<LifeFitness>);
 static_assert(std::is_base_of_v<ISelection, RandomSelection>);
 static_assert(std::is_base_of_v<ICrossover, TwoPointCrossover>);
 static_assert(std::is_base_of_v<IMutation, SwapMutation>);
+static_assert(!std::is_copy_constructible_v<GeneticAlgorithm>);
+static_assert(!std::is_copy_assignable_v<GeneticAlgorithm>);
 
 namespace {
 
@@ -307,6 +312,378 @@ void TestSwapMutation()
     Require(original.count() == (kCellCount + 2) / 3, "Mutation modified the parent copy");
 }
 
+struct LoopTrace {
+    explicit LoopTrace(GAConfig settings) : config(settings) {}
+
+    GAConfig config;
+    std::size_t selections = 0;
+    std::size_t crossovers = 0;
+    std::size_t mutations = 0;
+    std::size_t evaluations = 0;
+    int phase = 0; // 0: selection/evaluation, 1: crossover, 2/3: mutations.
+    int destroyed = 0;
+    const std::mt19937_64* generator = nullptr;
+    std::vector<std::vector<Solution>> populations;
+    std::function<void(Solution&, std::size_t)> mutate;
+    std::function<Evaluation(std::size_t, std::size_t, const Solution&)> evaluate =
+        [](std::size_t, std::size_t, const Solution&) { return Evaluation{10, true, 10}; };
+
+    void ObserveGenerator(const std::mt19937_64& random)
+    {
+        if (generator == nullptr) {
+            generator = &random;
+        }
+        Require(generator == &random, "GA operations received different generators");
+    }
+};
+
+class LoopSelection final : public ISelection {
+public:
+    explicit LoopSelection(LoopTrace& trace) : trace_(trace) {}
+    ~LoopSelection() override { ++trace_.destroyed; }
+
+    std::pair<std::size_t, std::size_t> Select(
+        const std::vector<Solution>& population, std::mt19937_64& random) const override
+    {
+        Require(trace_.phase == 0, "GA called selection out of order");
+        Require(population == trace_.populations.back(),
+                "GA modified the current population while producing offspring");
+        trace_.ObserveGenerator(random);
+        trace_.phase = 1;
+        ++trace_.selections;
+        return {0, 1};
+    }
+
+private:
+    LoopTrace& trace_;
+};
+
+class LoopCrossover final : public ICrossover {
+public:
+    explicit LoopCrossover(LoopTrace& trace) : trace_(trace) {}
+    ~LoopCrossover() override { ++trace_.destroyed; }
+
+    std::pair<Solution, Solution> Cross(
+        const Solution& first, const Solution& second, double probability,
+        std::mt19937_64& random) const override
+    {
+        Require(trace_.phase == 1, "GA called crossover out of order");
+        Require(probability == trace_.config.crossover_probability,
+                "GA passed the wrong crossover probability");
+        trace_.ObserveGenerator(random);
+        trace_.phase = 2;
+        ++trace_.crossovers;
+        return {first, second}; // Simulates a skipped crossover.
+    }
+
+private:
+    LoopTrace& trace_;
+};
+
+class LoopMutation final : public IMutation {
+public:
+    explicit LoopMutation(LoopTrace& trace) : trace_(trace) {}
+    ~LoopMutation() override { ++trace_.destroyed; }
+
+    void Mutate(Solution& child, double probability, std::mt19937_64& random) const override
+    {
+        Require(trace_.phase == 2 || trace_.phase == 3, "GA called mutation out of order");
+        Require(probability == trace_.config.mutation_probability,
+                "GA passed the wrong mutation probability");
+        trace_.ObserveGenerator(random);
+        if (trace_.mutate) {
+            trace_.mutate(child, trace_.mutations);
+        }
+        ++trace_.mutations;
+        trace_.phase = trace_.phase == 2 ? 3 : 0;
+    }
+
+private:
+    LoopTrace& trace_;
+};
+
+class LoopFitness final : public IFitness {
+public:
+    explicit LoopFitness(LoopTrace& trace) : trace_(trace) {}
+    ~LoopFitness() override { ++trace_.destroyed; }
+
+    Evaluation Evaluate(const Solution& solution) const override
+    {
+        Require(trace_.phase == 0, "GA evaluated before finishing both mutations");
+        const auto generation = trace_.evaluations / trace_.config.population_size;
+        const auto index = trace_.evaluations % trace_.config.population_size;
+        if (index == 0) {
+            trace_.populations.emplace_back();
+        }
+        trace_.populations.back().push_back(solution);
+        ++trace_.evaluations;
+        return trace_.evaluate(generation, index, solution);
+    }
+
+private:
+    LoopTrace& trace_;
+};
+
+GeneticAlgorithm MakeLoopAlgorithm(LoopTrace& trace)
+{
+    return GeneticAlgorithm(trace.config, 42,
+        std::make_unique<LoopSelection>(trace), std::make_unique<LoopCrossover>(trace),
+        std::make_unique<LoopMutation>(trace), std::make_unique<LoopFitness>(trace));
+}
+
+GeneticAlgorithm MakeRealAlgorithm(GAConfig config, std::uint64_t seed = 42)
+{
+    return GeneticAlgorithm(config, seed,
+        std::make_unique<RandomSelection>(), std::make_unique<TwoPointCrossover>(),
+        std::make_unique<SwapMutation>(), std::make_unique<LifeFitness>());
+}
+
+void CheckLoopCounts(const LoopTrace& trace, std::size_t generations)
+{
+    const auto size = trace.config.population_size;
+    Require(trace.selections == generations * size / 2, "Wrong number of selections");
+    Require(trace.crossovers == trace.selections, "Wrong number of crossovers");
+    Require(trace.mutations == generations * size, "Both children must be mutated");
+    Require(trace.evaluations == (generations + 1) * size,
+            "Every initial solution and offspring must be evaluated exactly once");
+    Require(trace.populations.size() == generations + 1 && trace.phase == 0,
+            "GA left an incomplete generation");
+    for (const auto& population : trace.populations) {
+        Require(population.size() == size, "GA changed the population size");
+    }
+}
+
+void MarkGenerations(LoopTrace& trace)
+{
+    trace.mutate = [&trace](Solution& child, std::size_t call) {
+        child.reset();
+        child.set(call / trace.config.population_size + 1);
+    };
+}
+
+void TestDefaultLoop()
+{
+    LoopTrace trace(GAConfig{});
+    trace.evaluate = [](std::size_t generation, std::size_t index, const Solution&) {
+        const std::size_t criterion = generation == 0 && index == 99 ? 9 : 10;
+        return Evaluation{criterion, true, criterion};
+    };
+    auto algorithm = MakeLoopAlgorithm(trace);
+    Require(algorithm.Generations() == 0, "New GA has a nonzero generation count");
+    const auto result = algorithm.Run();
+    Require(algorithm.Generations() == 50, "Default stagnation limit must be 50");
+    CheckLoopCounts(trace, 50);
+    Require(trace.populations.front().size() == 100, "Default population must contain 100 solutions");
+    Require(result && result->evaluation.criterion == 9
+            && result->solution == trace.populations.front().back(),
+            "GA did not evaluate or retain the best member of the initial population");
+    std::size_t live_cells = 0;
+    for (const auto& solution : trace.populations.front()) {
+        live_cells += solution.count();
+    }
+    Require(live_cells > 180000 && live_cells < 195000,
+            "Initial live-cell probability is unexpectedly far from 0.75");
+    Require(trace.populations.front()[0] != trace.populations.front()[1],
+            "Initial population reused the same random solution");
+}
+
+void TestGlobalBestAndReplacement()
+{
+    GAConfig config;
+    config.population_size = 4;
+    config.stagnation_limit = 3;
+    config.initial_live_probability = 0.0;
+    LoopTrace trace(config);
+    MarkGenerations(trace);
+    trace.evaluate = [](std::size_t generation, std::size_t, const Solution&) {
+        const std::array<std::size_t, 4> criteria{{5, 9, 7, 8}};
+        const auto criterion = criteria.at(generation);
+        return Evaluation{criterion, true, criterion};
+    };
+    auto algorithm = MakeLoopAlgorithm(trace);
+    const auto result = algorithm.Run();
+    Require(algorithm.Generations() == 3, "GA compared against the previous generation instead of global best");
+    CheckLoopCounts(trace, 3);
+    Require(result && result->solution.none() && result->evaluation.criterion == 5,
+            "GA lost the best solution when replacing the population");
+    for (std::size_t generation = 1; generation < trace.populations.size(); ++generation) {
+        Solution expected;
+        expected.set(generation);
+        for (const auto& solution : trace.populations[generation]) {
+            Require(solution == expected, "GA reinserted an elite or retained an old parent");
+        }
+    }
+}
+
+void TestImprovementAndTies()
+{
+    GAConfig config;
+    config.population_size = 4;
+    config.stagnation_limit = 3;
+    LoopTrace trace(config);
+    MarkGenerations(trace);
+    trace.evaluate = [](std::size_t generation, std::size_t, const Solution&) {
+        const std::array<std::size_t, 6> criteria{{10, 10, 8, 8, 9, 8}};
+        const auto criterion = criteria.at(generation);
+        return Evaluation{criterion, true, criterion};
+    };
+    auto algorithm = MakeLoopAlgorithm(trace);
+    const auto result = algorithm.Run();
+    Require(algorithm.Generations() == 5, "Strict improvement must reset stagnation; a tie must not");
+    CheckLoopCounts(trace, 5);
+    Solution expected;
+    expected.set(2);
+    Require(result && result->solution == expected && result->evaluation.criterion == 8,
+            "Tied solutions replaced the first best solution or its copy was modified");
+}
+
+void TestFeasibilityInLoop()
+{
+    GAConfig config;
+    config.population_size = 4;
+    config.stagnation_limit = 3;
+    LoopTrace trace(config);
+    trace.evaluate = [](std::size_t, std::size_t, const Solution&) {
+        return Evaluation{0, false, 2501};
+    };
+    auto unsuccessful = MakeLoopAlgorithm(trace);
+    Require(!unsuccessful.Run(), "An infeasible solution became the result");
+    Require(unsuccessful.Generations() == 3, "GA must also stop when no feasible solution exists");
+    CheckLoopCounts(trace, 3);
+
+    LoopTrace delayed(config);
+    MarkGenerations(delayed);
+    delayed.evaluate = [](std::size_t generation, std::size_t, const Solution&) {
+        return generation == 3 ? Evaluation{5, true, 5} : Evaluation{0, false, 2501};
+    };
+    auto successful = MakeLoopAlgorithm(delayed);
+    const auto result = successful.Run();
+    Require(successful.Generations() == 6, "First feasible solution must reset stagnation even at the limit");
+    CheckLoopCounts(delayed, 6);
+    Solution expected;
+    expected.set(3);
+    Require(result && result->evaluation.feasible && result->evaluation.criterion == 5
+            && result->solution == expected, "Infeasible offspring displaced the saved feasible result");
+}
+
+void TestInitializationAndRunReset()
+{
+    for (double probability : {0.0, 1.0}) {
+        GAConfig config;
+        config.population_size = 2;
+        config.stagnation_limit = 1;
+        config.initial_live_probability = probability;
+        LoopTrace trace(config);
+        auto algorithm = MakeLoopAlgorithm(trace);
+        algorithm.Run();
+        for (const auto& solution : trace.populations.front()) {
+            Require(probability == 0.0 ? solution.none() : solution.all(),
+                    "Initial probability endpoint is incorrect");
+        }
+    }
+
+    GAConfig config;
+    config.population_size = 4;
+    config.stagnation_limit = 2;
+    LoopTrace trace(config);
+    std::optional<BestSolution> saved;
+    Solution before;
+    {
+        auto algorithm = MakeLoopAlgorithm(trace);
+        saved = algorithm.Run();
+        Require(saved.has_value(), "First run should find a feasible result");
+        before = saved->solution;
+        const auto first_initial = trace.populations.front();
+        trace = LoopTrace(config);
+        trace.evaluate = [](std::size_t, std::size_t, const Solution&) {
+            return Evaluation{0, false, 2501};
+        };
+        Require(!algorithm.Run(), "Repeated Run retained the previous best solution");
+        Require(algorithm.Generations() == 2, "Repeated Run retained its generation counter");
+        CheckLoopCounts(trace, 2);
+        Require(trace.populations.front() != first_initial, "Repeated Run reseeded the generator");
+    }
+    Require(trace.destroyed == 4, "GA did not exclusively own and destroy all four dependencies");
+    Require(saved && saved->solution == before, "Returned result depends on GA lifetime or later runs");
+}
+
+void TestInvalidGAConfiguration()
+{
+    const auto rejected = [](const GAConfig& config) {
+        bool invalid = false;
+        try {
+            auto algorithm = MakeRealAlgorithm(config);
+        } catch (const std::invalid_argument&) {
+            invalid = true;
+        }
+        Require(invalid, "GA accepted an invalid configuration");
+    };
+    for (std::size_t size : {0U, 1U, 3U}) {
+        GAConfig config;
+        config.population_size = size;
+        rejected(config);
+    }
+    for (int limit : {0, -1}) {
+        GAConfig config;
+        config.stagnation_limit = limit;
+        rejected(config);
+    }
+    for (double GAConfig::* member : {&GAConfig::initial_live_probability,
+                                      &GAConfig::crossover_probability,
+                                      &GAConfig::mutation_probability}) {
+        for (double probability : {-0.1, 1.1, std::numeric_limits<double>::infinity(),
+                                    -std::numeric_limits<double>::infinity(),
+                                    std::numeric_limits<double>::quiet_NaN()}) {
+            GAConfig config;
+            config.*member = probability;
+            rejected(config);
+        }
+        for (double probability : {0.0, 1.0}) {
+            GAConfig config;
+            config.*member = probability;
+            auto algorithm = MakeRealAlgorithm(config);
+        }
+    }
+    for (int missing = 0; missing < 4; ++missing) {
+        std::unique_ptr<ISelection> selection = std::make_unique<RandomSelection>();
+        std::unique_ptr<ICrossover> crossover = std::make_unique<TwoPointCrossover>();
+        std::unique_ptr<IMutation> mutation = std::make_unique<SwapMutation>();
+        std::unique_ptr<IFitness> fitness = std::make_unique<LifeFitness>();
+        if (missing == 0) selection.reset();
+        if (missing == 1) crossover.reset();
+        if (missing == 2) mutation.reset();
+        if (missing == 3) fitness.reset();
+        bool invalid = false;
+        try {
+            GeneticAlgorithm algorithm(GAConfig{}, 42, std::move(selection),
+                std::move(crossover), std::move(mutation), std::move(fitness));
+        } catch (const std::invalid_argument&) {
+            invalid = true;
+        }
+        Require(invalid, "GA accepted a null dependency");
+    }
+}
+
+void TestRealGAReplay()
+{
+    GAConfig config;
+    config.population_size = 4;
+    config.stagnation_limit = 2;
+    config.initial_live_probability = 0.3;
+    auto first = MakeRealAlgorithm(config, 1706);
+    auto second = MakeRealAlgorithm(config, 1706);
+    const auto first_result = first.Run();
+    const auto second_result = second.Run();
+    Require(first_result && second_result, "Short real GA runs found no feasible solution");
+    Require(first.Generations() == second.Generations()
+            && first_result->solution == second_result->solution
+            && first_result->evaluation.criterion == second_result->evaluation.criterion,
+            "Full GA runs with the same seed differ");
+    const LifeFitness fitness;
+    ExpectEvaluation(fitness, first_result->solution, first_result->evaluation,
+                     "Recomputed GA result");
+}
+
 } // namespace
 
 int main()
@@ -317,8 +694,15 @@ int main()
         TestRandomSelection();
         TestTwoPointCrossover();
         TestSwapMutation();
+        TestDefaultLoop();
+        TestGlobalBestAndReplacement();
+        TestImprovementAndTies();
+        TestFeasibilityInLoop();
+        TestInitializationAndRunReset();
+        TestInvalidGAConfiguration();
+        TestRealGAReplay();
         std::cout << "PASS: solution representation, copy independence, interfaces, "
-                     "100-step fitness, feasibility, penalty, S1/C2/M2, seeded replay.\n";
+                     "100-step fitness, S1/C2/M2, GA loop, ownership, stopping, seeded replay.\n";
         return EXIT_SUCCESS;
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
