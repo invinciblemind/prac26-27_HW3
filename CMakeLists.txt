@@ -18,9 +18,13 @@ endfunction()
 add_library(life STATIC src/life.cpp)
 configure_hw3_target(life)
 
+add_library(life_fitness STATIC src/life_fitness.cpp)
+configure_hw3_target(life_fitness)
+target_link_libraries(life_fitness PUBLIC life)
+
 add_executable(ga src/main.cpp)
 configure_hw3_target(ga)
-target_link_libraries(ga PRIVATE life)
+target_link_libraries(ga PRIVATE life_fitness)
 
 add_executable(analyze tools/analyze.cpp)
 configure_hw3_target(analyze)
@@ -34,5 +38,6 @@ if(BUILD_TESTING)
 
     add_executable(ga_test tests/ga_test.cpp)
     configure_hw3_target(ga_test)
+    target_link_libraries(ga_test PRIVATE life_fitness)
     add_test(NAME ga_test COMMAND ga_test)
 endif()
