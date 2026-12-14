@@ -50,4 +50,13 @@ if(BUILD_TESTING)
     configure_hw3_target(ga_test)
     target_link_libraries(ga_test PRIVATE ga_core life_fitness variant17 output)
     add_test(NAME ga_test COMMAND ga_test)
+
+    # Python is used only for protocol/CLI integration tests, not for the research tools.
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME pipeline_test
+            COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/pipeline_test.py"
+                    "$<TARGET_FILE:analyze>" "${PROJECT_SOURCE_DIR}")
+        set_tests_properties(pipeline_test PROPERTIES TIMEOUT 120)
+    endif()
 endif()
