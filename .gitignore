@@ -2,3 +2,5 @@
 /build/
 /build-*/
 /results/
+/output/submission/
+/output/validation/
