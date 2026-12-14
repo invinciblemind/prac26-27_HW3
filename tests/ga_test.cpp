@@ -2,15 +2,19 @@
 #include "ga.hpp"
 #include "life_fitness.hpp"
 #include "operations.hpp"
+#include "output.hpp"
 #include "solution.hpp"
 #include "variant17.hpp"
 
 #include <array>
 #include <cstdlib>
 #include <exception>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <initializer_list>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -684,6 +688,85 @@ void TestRealGAReplay()
                      "Recomputed GA result");
 }
 
+class TemporaryOutputDirectory {
+public:
+    TemporaryOutputDirectory()
+    {
+        path = std::filesystem::temp_directory_path()
+            / ("hw3-output-test-" + std::to_string(std::random_device{}()));
+        Require(std::filesystem::create_directory(path), "Cannot create temporary test directory");
+    }
+    ~TemporaryOutputDirectory()
+    {
+        std::error_code error;
+        std::filesystem::remove_all(path, error);
+    }
+    TemporaryOutputDirectory(const TemporaryOutputDirectory&) = delete;
+    TemporaryOutputDirectory& operator=(const TemporaryOutputDirectory&) = delete;
+    std::filesystem::path path;
+};
+
+std::string ReadFile(const std::filesystem::path& path)
+{
+    std::ifstream input(path, std::ios::binary);
+    Require(input.is_open(), "Cannot read saved field");
+    const std::string contents{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+    Require(!input.bad(), "Saved field read failed");
+    return contents;
+}
+
+void TestOutput()
+{
+    TemporaryOutputDirectory temporary;
+    const auto directory = temporary.path / u8"поля с пробелами";
+    const Solution initial = Pattern({{0, 0}, {25, 24}, {25, 25}, {25, 26}});
+    SaveRunFields(initial, directory, 9, 10);
+    std::string expected_initial;
+    std::string expected_after100;
+    for (std::size_t row = 0; row < 50; ++row) {
+        for (std::size_t col = 0; col < 50; ++col) {
+            const bool blinker = row == 25 && col >= 24 && col <= 26;
+            expected_initial += blinker || (row == 0 && col == 0) ? u8"Х" : "-";
+            expected_after100 += blinker ? u8"Х" : "-";
+        }
+        expected_initial += '\n';
+        expected_after100 += '\n';
+    }
+    Require(ReadFile(directory / "series_9_run_10_sol.txt") == expected_initial,
+            "Initial field format, orientation, UTF-8 or filename is incorrect");
+    Require(ReadFile(directory / "series_9_run_10_sol_after100.txt") == expected_after100,
+            "State after 100 steps or its format is incorrect");
+    Require(initial.count() == 4 && initial.test(0), "Saving modified the initial field");
+
+    // Replacing an existing result must truncate it, not append to it.
+    SaveRunFields(Solution{}, directory, 9, 10);
+    const std::string empty = [] {
+        std::string text;
+        for (int row = 0; row < 50; ++row) text += std::string(50, '-') + '\n';
+        return text;
+    }();
+    Require(ReadFile(directory / "series_9_run_10_sol.txt") == empty
+            && ReadFile(directory / "series_9_run_10_sol_after100.txt") == empty,
+            "Saving did not replace previous files");
+
+    const auto not_directory = temporary.path / "regular_file";
+    { std::ofstream file(not_directory); file << "occupied"; }
+    bool rejected = false;
+    try { SaveRunFields(initial, not_directory, 0, 1); }
+    catch (const std::runtime_error&) { rejected = true; }
+    Require(rejected, "Output directory creation failure was ignored");
+
+    for (const auto* suffix : {"_sol.txt", "_sol_after100.txt"}) {
+        const auto blocked = directory / (std::string("series_0_run_1") + suffix);
+        std::filesystem::create_directory(blocked);
+        rejected = false;
+        try { SaveRunFields(initial, directory, 0, 1); }
+        catch (const std::runtime_error&) { rejected = true; }
+        Require(rejected, "Field file open failure was ignored");
+        std::filesystem::remove_all(blocked);
+    }
+}
+
 } // namespace
 
 int main()
@@ -701,8 +784,9 @@ int main()
         TestInitializationAndRunReset();
         TestInvalidGAConfiguration();
         TestRealGAReplay();
+        TestOutput();
         std::cout << "PASS: solution representation, copy independence, interfaces, "
-                     "100-step fitness, S1/C2/M2, GA loop, ownership, stopping, seeded replay.\n";
+                     "100-step fitness, S1/C2/M2, GA loop, seeded replay, UTF-8 output.\n";
         return EXIT_SUCCESS;
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';

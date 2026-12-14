@@ -28,9 +28,13 @@ configure_hw3_target(variant17)
 add_library(ga_core STATIC src/ga.cpp)
 configure_hw3_target(ga_core)
 
+add_library(output STATIC src/output.cpp)
+configure_hw3_target(output)
+target_link_libraries(output PUBLIC life)
+
 add_executable(ga src/main.cpp)
 configure_hw3_target(ga)
-target_link_libraries(ga PRIVATE ga_core life_fitness variant17)
+target_link_libraries(ga PRIVATE ga_core life_fitness variant17 output)
 
 add_executable(analyze tools/analyze.cpp)
 configure_hw3_target(analyze)
@@ -44,6 +48,6 @@ if(BUILD_TESTING)
 
     add_executable(ga_test tests/ga_test.cpp)
     configure_hw3_target(ga_test)
-    target_link_libraries(ga_test PRIVATE ga_core life_fitness variant17)
+    target_link_libraries(ga_test PRIVATE ga_core life_fitness variant17 output)
     add_test(NAME ga_test COMMAND ga_test)
 endif()
